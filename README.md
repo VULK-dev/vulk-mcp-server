@@ -67,9 +67,53 @@ Reading and building are separate permissions: a connection that was not granted
 - The connector reads and writes only inside the signed-in account: its projects, plan, credits and usage. The text you ask the assistant to build is sent to VULK as the project brief (up to 8,000 characters).
 - Each build request carries a `request_id`; repeating a request with the same id returns the same receipt instead of building twice.
 
-## Legacy local package
+## mcp-doctor: check any remote MCP server's OAuth
 
-The npm packages `vulk-mcp-server` (1.1.0 and earlier) and `@vulk/mcp-server` (1.0.0) are separate local command-line packages (they run on your own machine) from before this connector. They authenticate with an API key (`VULK_API_KEY`) instead of OAuth and expose different tools. This connector does not use them, and their tool names and behaviour are not described here.
+This repository also ships `mcp-doctor`, a small, dependency-free checker for **any** remote MCP server. It sends one `initialize` request without a token and reads the public metadata, then reports whether a client can discover and connect to the server the way the MCP authorization spec expects:
+
+- `401` with a `WWW-Authenticate: Bearer` challenge that points at the resource metadata
+- protected-resource metadata (RFC 9728) that names the server and an HTTPS authorization server
+- authorization-server metadata (RFC 8414) with a matching issuer, PKCE `S256`, the authorization-code grant, refresh tokens, dynamic client registration (RFC 7591), public clients and token revocation (RFC 7009)
+- the CORS header browser clients need to read the challenge
+
+It checks what the server advertises, which catches most discovery mistakes; it cannot prove that registration or token refresh then work. It never registers a client or asks for a token, follows no redirects, and only fetches HTTPS URLs on public hosts (add `--allow-local` for a development server).
+
+```bash
+git clone https://github.com/VULK-dev/vulk-mcp-server && cd vulk-mcp-server
+npm install && npm run build
+node dist/cli.js https://your-server.example/mcp          # readable report
+node dist/cli.js https://your-server.example/mcp --json   # for CI
+```
+
+It exits with `1` when a required check fails, so it can catch a discovery regression in CI. Run against VULK's own connector:
+
+```text
+MCP OAuth check for https://app.vulk.dev/mcp
+PASS  Rejects a request without a token with 401
+PASS  Challenge points at the resource metadata
+PASS  Publishes protected-resource metadata (RFC 9728)
+PASS  Authorization server publishes metadata (RFC 8414)
+PASS  Supports the `code` response type
+PASS  Supports PKCE with S256
+PASS  Supports dynamic client registration (RFC 7591)
+...
+18 passed, 0 warnings, 0 failed
+```
+
+It can also be used as a library: `import { diagnose } from "vulk-mcp-server"`.
+
+## Development
+
+```bash
+npm install
+npm test        # type-checks, then runs the tests against a local fixture server
+```
+
+The tests check `mcp-doctor` against a local server that breaks one rule at a time, and check that this README's tool table, `tools.json` and every client manifest describe the same server, scopes and version. See `CONTRIBUTING.md`.
+
+## Older local package
+
+Versions 1.x of the npm package `vulk-mcp-server`, and `@vulk/mcp-server` 1.0.0, were local command-line servers that authenticated with an API key. They are retired in favour of the hosted connector above, and the Smithery and Glama listings that installed them are no longer maintained here. Their source is kept on the `legacy/1.x` branch.
 
 ## License
 
