@@ -5,3 +5,4 @@ dist/
 .env.*
 .npmrc
 .mcpregistry_*
+.test-build/

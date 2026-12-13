@@ -1,0 +1,15 @@
+{
+  "server": "https://app.vulk.dev/mcp",
+  "scopes": ["projects.read", "usage.read", "projects.write"],
+  "tools": [
+    { "name": "list_projects", "scope": "projects.read", "writes": false },
+    { "name": "get_project", "scope": "projects.read", "writes": false },
+    { "name": "get_project_files", "scope": "projects.read", "writes": false },
+    { "name": "get_usage", "scope": "usage.read", "writes": false },
+    { "name": "open_billing", "scope": null, "writes": false },
+    { "name": "create_project", "scope": "projects.write", "writes": true },
+    { "name": "continue_project", "scope": "projects.write", "writes": true },
+    { "name": "get_operation", "scope": "projects.read", "writes": false },
+    { "name": "stop_operation", "scope": "projects.write", "writes": true }
+  ]
+}
