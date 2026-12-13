@@ -36,6 +36,6 @@ test("nothing points at a personal account or the retired API-key flow", () => {
   const files = ["README.md", "package.json", "server.json", "gemini-extension.json", ".cursor-plugin/plugin.json", "mcp.json"];
   for (const f of files) {
     const text = read(f);
-    assert.doesNotMatch(text, /@gmail\.com|VULK_API_KEY=|api-keys/i, f);
+    assert.doesNotMatch(text, /@gmail\.com|github\.com\/(?!VULK-dev\b|modelcontextprotocol\b)[\w-]+\/|VULK_API_KEY=|api-keys/i, f);
   }
 });

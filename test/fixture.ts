@@ -8,6 +8,7 @@ export interface FixtureOptions {
   resource?: (base: string) => string;
   pkce?: string[];
   registration?: boolean;
+  cimd?: boolean;
   grants?: string[];
   issuer?: (base: string) => string;
   responseTypes?: string[];
@@ -60,6 +61,7 @@ export async function startFixture(opts: FixtureOptions = {}): Promise<{ url: st
         authorization_endpoint: `${base}/oauth/authorize`,
         token_endpoint: `${base}/oauth/token`,
         ...(opts.registration === false ? {} : { registration_endpoint: `${base}/oauth/register` }),
+        ...(opts.cimd ? { client_id_metadata_document_supported: true } : {}),
         revocation_endpoint: `${base}/oauth/revoke`,
         response_types_supported: opts.responseTypes ?? ["code"],
         code_challenge_methods_supported: opts.pkce ?? ["S256"],

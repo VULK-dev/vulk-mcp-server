@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { diagnose, isPrivateIp, parseBearerChallenge, resourceMetadataUrl, authServerMetadataUrls, type Report } from "../src/doctor.js";
+import { diagnose, isPrivateIp, makePublicOnlyLookup, parseBearerChallenge, resourceMetadataUrl, authServerMetadataUrls, type Report } from "../src/doctor.js";
 import { startFixture, type FixtureOptions } from "./fixture.js";
 
 const statusOf = (r: Report, id: string) => r.checks.find((c) => c.id === id)?.status;
@@ -154,4 +154,57 @@ test("never prints credentials hidden in opaque values or lists", async () => {
   } finally {
     await f.close();
   }
+});
+
+test("accepts client ID metadata documents instead of dynamic registration", async () => {
+  const r = await run({ registration: false, cimd: true });
+  assert.equal(statusOf(r, "dcr"), "pass");
+});
+
+test("reports a redirect once, not also as a wrong status", async () => {
+  const r = await run({ redirect: true });
+  assert.equal(statusOf(r, "unauthorized"), undefined);
+  assert.equal(r.checks.filter((c) => c.status === "fail").length, 1);
+});
+
+test("treats differently written URLs of the same server as the same resource", async () => {
+  const f = await startFixture();
+  try {
+    // Same URL with a dot segment: the WHATWG parser resolves it to the fixture's own URL.
+    const spelled = f.url.replace(/\/mcp$/, "/x/../mcp");
+    assert.notEqual(spelled, f.url);
+    const r = await diagnose(spelled, { timeoutMs: 5_000, allowLocal: true });
+    assert.equal(statusOf(r, "resource-match"), "pass");
+  } finally {
+    await f.close();
+  }
+});
+
+test("refuses a private host written with a trailing dot, even with a custom fetch", async () => {
+  let fetched = false;
+  const r = await diagnose("https://localhost./mcp", { fetch: async () => { fetched = true; return new Response(null, { status: 401 }); } });
+  assert.equal(statusOf(r, "url"), "fail");
+  assert.equal(fetched, false);
+});
+
+const fakeResolver = (addresses: Array<{ address: string; family: number }>) =>
+  ((_host: string, _opts: unknown, cb: (e: Error | null, a: unknown) => void) => cb(null, addresses)) as never;
+
+for (const [name, list] of [
+  ["loopback", [{ address: "127.0.0.1", family: 4 }]],
+  ["a private network", [{ address: "10.1.2.3", family: 4 }]],
+  ["an IPv4-mapped private address", [{ address: "::ffff:10.0.0.1", family: 6 }]],
+  ["a public and a private address together", [{ address: "93.184.216.34", family: 4 }, { address: "192.168.1.1", family: 4 }]],
+] as const) {
+  test(`the connect-time lookup refuses a name that resolves to ${name}`, async () => {
+    const lookup = makePublicOnlyLookup(fakeResolver([...list]));
+    const err = await new Promise<Error | null>((resolve) => lookup("rebind.example", {}, (e) => resolve(e)));
+    assert.match(String(err?.message), /private address/);
+  });
+}
+
+test("the connect-time lookup lets a public address through", async () => {
+  const lookup = makePublicOnlyLookup(fakeResolver([{ address: "93.184.216.34", family: 4 }]));
+  const got = await new Promise<string>((resolve, reject) => lookup("public.example", {}, (e, a) => (e ? reject(e) : resolve(String(a)))));
+  assert.equal(got, "93.184.216.34");
 });

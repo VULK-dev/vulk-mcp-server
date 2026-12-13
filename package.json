@@ -1,6 +1,7 @@
 {
   "name": "vulk-mcp-server",
   "version": "2.0.0",
+  "private": true,
   "description": "VULK's hosted MCP connector (OAuth, no API key) and mcp-doctor, a read-only checker for any remote MCP server's OAuth discovery.",
   "keywords": [
     "mcp",
@@ -19,27 +20,48 @@
     "vulk"
   ],
   "homepage": "https://vulk.dev",
-  "bugs": { "url": "https://github.com/VULK-dev/vulk-mcp-server/issues" },
-  "repository": { "type": "git", "url": "git+https://github.com/VULK-dev/vulk-mcp-server.git" },
+  "bugs": {
+    "url": "https://github.com/VULK-dev/vulk-mcp-server/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/VULK-dev/vulk-mcp-server.git"
+  },
   "license": "MIT",
-  "author": { "name": "VULK", "email": "support@vulk.dev", "url": "https://vulk.dev" },
+  "author": {
+    "name": "VULK",
+    "email": "support@vulk.dev",
+    "url": "https://vulk.dev"
+  },
   "type": "module",
   "main": "dist/doctor.js",
   "types": "dist/doctor.d.ts",
-  "exports": { ".": "./dist/doctor.js" },
-  "bin": { "mcp-doctor": "dist/cli.js" },
-  "files": ["dist", "tools.json", "server.json", "gemini-extension.json", "README.md", "LICENSE"],
+  "exports": {
+    ".": "./dist/doctor.js"
+  },
+  "bin": {
+    "mcp-doctor": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "tools.json",
+    "server.json",
+    "gemini-extension.json",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.test.json --noEmit",
     "test": "node -e \"require('fs').rmSync('.test-build',{recursive:true,force:true})\" && tsc -p tsconfig.test.json && node --test .test-build/test/doctor.test.js .test-build/test/contract.test.js",
-    "doctor": "npm run build && node dist/cli.js",
-    "prepublishOnly": "npm test && npm run build"
+    "doctor": "npm run build && node dist/cli.js https://app.vulk.dev/mcp"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
     "typescript": "^5.7.0"
   },
-  "engines": { "node": ">=20" },
+  "engines": {
+    "node": ">=22"
+  },
   "mcpName": "io.github.VULK-dev/vulk-mcp-server"
 }

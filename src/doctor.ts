@@ -1,3 +1,8 @@
+import { lookup as dnsLookup, type LookupAddress } from "node:dns";
+import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
+import { BlockList, isIP, type LookupFunction } from "node:net";
+import { Readable } from "node:stream";
+
 /**
  * Checks that a remote MCP server is discoverable and connectable over OAuth,
  * the way the MCP authorization spec expects:
@@ -32,10 +37,6 @@ export interface Report {
   ok: boolean;
 }
 
-import { lookup as dnsLookup, type LookupAddress } from "node:dns";
-import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
-import { BlockList, isIP, type LookupFunction } from "node:net";
-import { Readable } from "node:stream";
 
 export type Fetch = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -43,8 +44,16 @@ const MAX_BODY_BYTES = 256 * 1024;
 const MAX_AUTH_SERVERS = 3;
 
 export interface DoctorOptions {
+  /**
+   * Replaces the built-in fetch. The built-in one refuses private addresses at
+   * connect time (after DNS); a custom fetch only gets the host-name check, so
+   * it must apply its own address policy.
+   */
   fetch?: Fetch;
+  /** Per request. Default 15 000 ms. */
   timeoutMs?: number;
+  /** For the whole diagnosis. Default 60 000 ms. */
+  totalTimeoutMs?: number;
   /** Allow http:// and loopback or private hosts. Off by default; for local development servers and tests only. */
   allowLocal?: boolean;
 }
@@ -54,7 +63,7 @@ const INITIALIZE = {
   id: 1,
   method: "initialize",
   params: {
-    protocolVersion: "2025-06-18",
+    protocolVersion: "2025-11-25",
     capabilities: {},
     clientInfo: { name: "mcp-doctor", version: "2.0.0" },
   },
@@ -167,8 +176,9 @@ export function isPrivateIp(ip: string): boolean {
  * dialed (no gap between check and connection), and TLS still verifies the
  * certificate against the host name.
  */
-const publicOnlyLookup: LookupFunction = (hostname, options, callback) => {
-  dnsLookup(hostname, { ...options, all: true }, (err, addresses) => {
+export function makePublicOnlyLookup(resolve: typeof dnsLookup = dnsLookup): LookupFunction {
+  return (hostname, options, callback) => {
+  resolve(hostname, { ...options, all: true }, (err, addresses) => {
     if (err) return callback(err, "", 0);
     const list = addresses as unknown as LookupAddress[];
     const bad = list.find((a) => isPrivateIp(a.address));
@@ -176,7 +186,10 @@ const publicOnlyLookup: LookupFunction = (hostname, options, callback) => {
     if ((options as { all?: boolean }).all) return (callback as unknown as (e: null, a: LookupAddress[]) => void)(null, list);
     callback(null, list[0].address, list[0].family);
   });
-};
+  };
+}
+
+const publicOnlyLookup = makePublicOnlyLookup();
 
 /** A private agent: every socket it opens goes through publicOnlyLookup, and it shares none with other callers. */
 const GUARDED_AGENT = new HttpsAgent({ keepAlive: false, lookup: publicOnlyLookup });
@@ -223,14 +236,13 @@ function allowedUrl(value: unknown, allowLocal: boolean): boolean {
     if (u.username || u.password) return false;
     if (allowLocal) return u.protocol === "https:" || u.protocol === "http:";
     if (u.protocol !== "https:") return false;
-    const host = u.hostname.replace(/^\[|\]$/g, "");
+    const host = u.hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "");
     return isIP(host) ? !isPrivateIp(host) : !PRIVATE_HOST.test(host);
   } catch {
     return false;
   }
 }
 
-/** Shortens remote-controlled text before it is printed (CI logs). */
 /**
  * Values that could carry credentials are never echoed as written: a string
  * with "@" is printed only as a URL re-serialized with its username and
@@ -249,13 +261,14 @@ function redact(text: string): string {
   return "(value omitted: it contains @ and is not a plain web URL)";
 }
 
+/** Shortens remote-controlled text and strips control and bidi characters before it is printed (CI logs). */
 function clip(value: unknown): string {
   let text: string;
   if (typeof value === "string") text = value;
   else if (Array.isArray(value)) text = value.filter((v): v is string => typeof v === "string").map(redact).join(" ") || `array of ${value.length}`;
   else if (value === null || typeof value !== "object") text = String(value);
   else text = "object";
-  const clean = redact(String(text)).replace(/[\u0000-\u001f\u007f]/g, " ");
+  const clean = redact(String(text)).replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, " ");
   return clean.length > 160 ? `${clean.slice(0, 157)}...` : clean;
 }
 
@@ -287,10 +300,10 @@ async function readCapped(res: Response): Promise<string | null> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-async function getJson(fetcher: Fetch, url: string, timeoutMs: number): Promise<{ status: number; body: unknown }> {
+async function getJson(fetcher: Fetch, url: string, signal: () => AbortSignal): Promise<{ status: number; body: unknown }> {
   // Redirects are not followed: each hop would need the same URL policy, and
   // well-known metadata is expected at the exact URL.
-  const res = await fetcher(url, { headers: { accept: "application/json" }, redirect: "manual", signal: AbortSignal.timeout(timeoutMs) });
+  const res = await fetcher(url, { headers: { accept: "application/json" }, redirect: "manual", signal: signal() });
   let body: unknown = null;
   try {
     const text = await readCapped(res);
@@ -302,52 +315,57 @@ async function getJson(fetcher: Fetch, url: string, timeoutMs: number): Promise<
 }
 
 export async function diagnose(rawServer: string, options: DoctorOptions = {}): Promise<Report> {
-  const server = rawServer;
   const shown = clip(rawServer);
   const fetcher: Fetch = options.fetch ?? (options.allowLocal ? (i, init) => fetch(i, init) : guardedFetch);
   const timeoutMs = options.timeoutMs ?? 15_000;
+  const deadline = AbortSignal.timeout(options.totalTimeoutMs ?? 60_000);
+  const signal = () => AbortSignal.any([AbortSignal.timeout(timeoutMs), deadline]);
   const allowLocal = options.allowLocal ?? false;
   const isHttps = (v: unknown) => allowedUrl(v, allowLocal);
   const checks: Check[] = [];
   const add = (id: string, status: Status, title: string, detail?: string) => checks.push({ id, status, title, detail });
   const done = (): Report => ({ server: shown, checks, ok: checks.every((c) => c.status !== "fail") });
 
-  if (/#/.test(server)) {
+  if (/#/.test(rawServer)) {
     add("url", "fail", "Server URL has no fragment", "RFC 9728 resource identifiers cannot contain a fragment");
     return done();
   }
-  if (!isHttps(server)) {
-    add("url", "fail", "Server URL is HTTPS on a public host", `${clip(server)} is not allowed; use --allow-local for a development server`);
+  if (!isHttps(rawServer)) {
+    add("url", "fail", "Server URL is HTTPS on a public host", `${clip(rawServer)} is not allowed; use --allow-local for a development server`);
     return done();
   }
+  // Compared and derived in normalized form, so "HOST:443" and "host" are the same server.
+  const server = new URL(rawServer).href;
 
   // 1. Unauthenticated initialize → 401 + WWW-Authenticate
   let challenge: Record<string, string> | null = null;
   try {
     const res = await fetcher(server, {
       method: "POST",
-      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+      // An Origin makes servers that only send CORS headers to browsers show them.
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream", origin: "https://mcp-doctor.invalid" },
       body: JSON.stringify(INITIALIZE),
       redirect: "manual",
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: signal(),
     });
     await res.body?.cancel().catch(() => undefined);
-    if (res.status === 401) add("unauthorized", "pass", "Rejects a request without a token with 401");
-    else add("unauthorized", "fail", "Rejects a request without a token with 401", `got HTTP ${res.status}`);
     if (res.status >= 300 && res.status < 400) {
-      add("redirect", "fail", "Answers at its own URL", "the server redirected; MCP clients and this checker do not follow redirects here");
+      const to = res.headers.get("location");
+      add("redirect", "fail", "Answers at its own URL", `redirected${to ? ` to ${clip(to)}` : ""}; MCP clients and this checker do not follow redirects here`);
       return done();
     }
+    if (res.status === 401) add("unauthorized", "pass", "Rejects a request without a token with 401");
+    else add("unauthorized", "fail", "Rejects a request without a token with 401", `got HTTP ${res.status}`);
 
     challenge = parseBearerChallenge(res.headers.get("www-authenticate"));
     if (!challenge) add("challenge", "fail", "Sends a WWW-Authenticate: Bearer challenge", "header missing or not Bearer");
-    else if (!challenge.resource_metadata) add("challenge", "fail", "Challenge points at the resource metadata", "no resource_metadata parameter (required by the MCP authorization spec, 2025-06-18)");
+    else if (!challenge.resource_metadata) add("challenge", "fail", "Challenge points at the resource metadata", "no resource_metadata parameter (required by the MCP authorization spec)");
     else add("challenge", "pass", "Challenge points at the resource metadata", clip(challenge.resource_metadata));
 
     const exposed = (res.headers.get("access-control-expose-headers") ?? "").toLowerCase();
     const exposedList = exposed.split(",").map((h) => h.trim());
     if (exposedList.includes("www-authenticate") || exposedList.includes("*")) add("cors", "pass", "Lists WWW-Authenticate in Access-Control-Expose-Headers");
-    else add("cors", "warn", "Lists WWW-Authenticate in Access-Control-Expose-Headers", "browser-based clients may not see the challenge (origin and preflight are not checked)");
+    else add("cors", "warn", "Lists WWW-Authenticate in Access-Control-Expose-Headers", "browser-based clients may not see the challenge (preflight is not checked)");
   } catch (e) {
     add("unauthorized", "fail", "Server answers", clip(e instanceof Error ? e.message : String(e)));
     return done();
@@ -359,7 +377,7 @@ export async function diagnose(rawServer: string, options: DoctorOptions = {}): 
     add("resource-metadata", "fail", "Resource metadata URL is HTTPS on a public host", clip(prmUrl));
     return done();
   }
-  const prm = await getJson(fetcher, prmUrl, timeoutMs).catch((e) => ({ status: 0, body: String(e) }));
+  const prm = await getJson(fetcher, prmUrl, signal).catch((e) => ({ status: 0, body: String(e) }));
   if (prm.status !== 200 || !isObject(prm.body)) {
     add("resource-metadata", "fail", "Publishes protected-resource metadata (RFC 9728)", `HTTP ${prm.status} at ${clip(prmUrl)}`);
     return done();
@@ -368,18 +386,30 @@ export async function diagnose(rawServer: string, options: DoctorOptions = {}): 
   add("resource-metadata", "pass", "Publishes protected-resource metadata (RFC 9728)", clip(prmUrl));
 
   // RFC 9728 §3.3: the resource value must be identical to the server's identifier.
-  if (prmBody.resource === server) add("resource-match", "pass", "Metadata `resource` is exactly this server");
+  const normalized = (v: unknown) => {
+    try {
+      return typeof v === "string" ? new URL(v).href : null;
+    } catch {
+      return null;
+    }
+  };
+  if (normalized(prmBody.resource) === server) add("resource-match", "pass", "Metadata `resource` is exactly this server");
   else if (typeof prmBody.resource === "string" && prmBody.resource.replace(/\/$/, "") === server.replace(/\/$/, ""))
     add("resource-match", "fail", "Metadata `resource` is exactly this server", `differs by a trailing slash, which clients treat as another resource: ${clip(prmBody.resource)}`);
   else add("resource-match", "fail", "Metadata `resource` is exactly this server", `resource is ${clip(prmBody.resource)}`);
 
   // RFC 8414 §2: an issuer has no query or fragment; such entries are skipped.
-  const servers = strings(prmBody.authorization_servers).filter((v) => isHttps(v) && !/[?#]/.test(v)).slice(0, MAX_AUTH_SERVERS);
+  const listed = strings(prmBody.authorization_servers);
+  const valid = listed.filter((v) => isHttps(v) && !/[?#]/.test(v));
+  const servers = valid.slice(0, MAX_AUTH_SERVERS);
   if (!servers.length) {
-    add("auth-servers", "fail", "Names an HTTPS authorization server", "authorization_servers is empty or not HTTPS");
+    add("auth-servers", "fail", "Names an HTTPS authorization server", "authorization_servers is empty, not HTTPS, or has a query or fragment");
     return done();
   }
   add("auth-servers", "pass", "Names an HTTPS authorization server", clip(servers.join(" ")));
+  const skipped = listed.filter((v) => !valid.includes(v));
+  if (skipped.length) add("auth-servers-skipped", "warn", "Every listed authorization server is a valid HTTPS issuer", `skipped ${skipped.length}: ${clip(skipped)}`);
+  if (valid.length > MAX_AUTH_SERVERS) add("auth-servers-limit", "warn", "Lists a checkable number of authorization servers", `only the first ${MAX_AUTH_SERVERS} of ${valid.length} were checked`);
 
   const scopes = strings(prmBody.scopes_supported);
   if (scopes.length) add("scopes", "pass", "Lists the scopes it accepts", clip(scopes.join(" ")));
@@ -393,7 +423,7 @@ export async function diagnose(rawServer: string, options: DoctorOptions = {}): 
   let mismatch = "";
   for (const candidate of servers) {
     for (const url of authServerMetadataUrls(candidate)) {
-      const r = await getJson(fetcher, url, timeoutMs).catch(() => ({ status: 0, body: null }));
+      const r = await getJson(fetcher, url, signal).catch(() => ({ status: 0, body: null }));
       if (r.status !== 200 || !isObject(r.body)) continue;
       // RFC 8414 §3.3: the issuer must be identical to the one the URL was built from.
       if (r.body.issuer !== candidate) {
@@ -404,7 +434,7 @@ export async function diagnose(rawServer: string, options: DoctorOptions = {}): 
       break;
     }
   }
-  const noFragment = (v: unknown) => isHttps(v) && !new URL(String(v)).hash && !String(v).includes("#");
+  const noFragment = (v: unknown) => isHttps(v) && !String(v).includes("#");
   const usable = (b: Record<string, unknown>) =>
     strings(b.code_challenge_methods_supported).includes("S256") &&
     strings(b.response_types_supported).includes("code") &&
@@ -421,9 +451,7 @@ export async function diagnose(rawServer: string, options: DoctorOptions = {}): 
     return done();
   }
   add("as-metadata", "pass", "Authorization server publishes metadata (RFC 8414)", clip(asUrl));
-  // RFC 8414 §2: the issuer has no query or fragment.
-  if (/[?#]/.test(issuer)) add("issuer", "fail", "Metadata `issuer` is exactly the authorization server", `issuer has a query or fragment: ${clip(issuer)}`);
-  else add("issuer", "pass", "Metadata `issuer` is exactly the authorization server", clip(issuer));
+  add("issuer", "pass", "Metadata `issuer` is exactly the authorization server", clip(issuer));
 
   const responseTypes = strings(asBody.response_types_supported);
   if (responseTypes.includes("code")) add("response-type", "pass", "Supports the `code` response type");
@@ -445,8 +473,11 @@ export async function diagnose(rawServer: string, options: DoctorOptions = {}): 
   if (grants.includes("refresh_token")) add("refresh", "pass", "Issues refresh tokens");
   else add("refresh", "warn", "Issues refresh tokens", "users will have to reconnect when the access token expires");
 
-  if (isHttps(asBody.registration_endpoint)) add("dcr", "pass", "Supports dynamic client registration (RFC 7591)");
-  else add("dcr", "warn", "Supports dynamic client registration (RFC 7591)", "clients must be registered by hand");
+  // MCP 2025-11-25: client ID metadata documents are the preferred way; dynamic registration is the fallback.
+  const dcrTitle = "Lets clients register themselves (client ID metadata documents or RFC 7591)";
+  if (asBody.client_id_metadata_document_supported === true) add("dcr", "pass", dcrTitle, "client ID metadata documents");
+  else if (isHttps(asBody.registration_endpoint)) add("dcr", "pass", dcrTitle, "dynamic client registration");
+  else add("dcr", "warn", dcrTitle, "clients must be registered by hand");
 
   const authMethods = asBody.token_endpoint_auth_methods_supported === undefined ? ["client_secret_basic"] : strings(asBody.token_endpoint_auth_methods_supported);
   if (authMethods.includes("none")) add("public-clients", "pass", "Accepts public clients (no client secret)");

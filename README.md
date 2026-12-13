@@ -73,7 +73,7 @@ This repository also ships `mcp-doctor`, a small, dependency-free checker for **
 
 - `401` with a `WWW-Authenticate: Bearer` challenge that points at the resource metadata
 - protected-resource metadata (RFC 9728) that names the server and an HTTPS authorization server
-- authorization-server metadata (RFC 8414) with a matching issuer, PKCE `S256`, the authorization-code grant, refresh tokens, dynamic client registration (RFC 7591), public clients and token revocation (RFC 7009)
+- authorization-server metadata (RFC 8414) with a matching issuer, PKCE `S256`, the authorization-code grant, refresh tokens, self-registration (client ID metadata documents or dynamic registration, RFC 7591), public clients and token revocation (RFC 7009)
 - the CORS header browser clients need to read the challenge
 
 It checks what the server advertises, which catches most discovery mistakes; it cannot prove that registration or token refresh then work. It never registers a client or asks for a token, follows no redirects, and only fetches HTTPS URLs on public hosts (add `--allow-local` for a development server).
@@ -95,12 +95,12 @@ PASS  Publishes protected-resource metadata (RFC 9728)
 PASS  Authorization server publishes metadata (RFC 8414)
 PASS  Supports the `code` response type
 PASS  Supports PKCE with S256
-PASS  Supports dynamic client registration (RFC 7591)
+PASS  Lets clients register themselves (client ID metadata documents or RFC 7591)
 ...
 18 passed, 0 warnings, 0 failed
 ```
 
-It can also be used as a library: `import { diagnose } from "vulk-mcp-server"`.
+From a clone it also works as a library: `import { diagnose } from "./dist/doctor.js"`. Options: `--json`, `--allow-local`, `--timeout <seconds>`, `--version`. Exit codes: `0` all required checks pass, `1` a required check fails, `2` usage error.
 
 ## Development
 
